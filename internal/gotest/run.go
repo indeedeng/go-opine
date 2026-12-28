@@ -142,10 +142,13 @@ func parseGoTestJSONOutput(r io.Reader, to resultAccepter) error {
 	if err := parser.Parse(r); err != nil {
 		return err
 	}
-	if err := aggregator.CheckAllEventsConsumed(); err != nil {
+	// The stream has ended, so any events/results still buffered can
+	// no longer be completed (e.g. a test that called os.Exit). Report
+	// them instead of dropping them with an error.
+	if err := aggregator.Flush(); err != nil {
 		return err
 	}
-	if err := grouper.CheckAllResultsConsumed(); err != nil {
+	if err := grouper.Flush(); err != nil {
 		return err
 	}
 	return nil
