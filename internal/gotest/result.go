@@ -2,6 +2,7 @@ package gotest
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -132,6 +133,55 @@ func filterBuildWarnings(events map[resultKey][]event) map[resultKey][]event {
 	return filtered
 }
 
+// Flush forwards any events that never received a terminal
+// (pass/fail/skip/build-fail) event as results with outcome "fail".
+//
+// This happens when a test calls os.Exit (or the test binary is
+// otherwise terminated abruptly): the test binary ends without
+// emitting a terminal event for the test, although the package
+// still gets a terminal event. Without flushing, those buffered
+// events would be reported as an error and the test would be dropped
+// from the report entirely. Only call Flush once the event stream
+// has ended (i.e. after a successful Parse); pending events at that
+// point can no longer be completed.
+func (a *resultAggregator) Flush() error {
+	if a.err != nil {
+		return a.err
+	}
+	filtered := filterBuildWarnings(a.events)
+	keys := make([]resultKey, 0, len(filtered))
+	for rk := range filtered {
+		keys = append(keys, rk)
+	}
+	// Forward test results before package results so the downstream
+	// grouper still sees tests ahead of their package result.
+	sort.Slice(keys, func(i, j int) bool {
+		if (keys[i].Test == "") != (keys[j].Test == "") {
+			return keys[i].Test != ""
+		}
+		if keys[i].Package != keys[j].Package {
+			return keys[i].Package < keys[j].Package
+		}
+		if keys[i].Test != keys[j].Test {
+			return keys[i].Test < keys[j].Test
+		}
+		return keys[i].ImportPath < keys[j].ImportPath
+	})
+	for _, rk := range keys {
+		var output strings.Builder
+		for _, e := range filtered[rk] {
+			output.WriteString(e.Output)
+		}
+		res := result{Key: rk, Outcome: "fail", Output: output.String()}
+		if err := a.to.Accept(res); err != nil {
+			a.setErr(err)
+			return a.err
+		}
+	}
+	a.events = make(map[resultKey][]event)
+	return nil
+}
+
 // CheckAllEventsConsumed checks that all events are consumed and that
 // no error occurred in any Accept.
 func (a *resultAggregator) CheckAllEventsConsumed() error {
@@ -209,6 +259,29 @@ func (r *resultPackageGrouper) Accept(res result) error {
 	}
 	delete(r.pkgResults, res.Key.Package)
 
+	return nil
+}
+
+// Flush forwards any buffered results that were never followed by
+// their package result. This can happen when a test was flushed by
+// the resultAggregator after its package result had already been
+// forwarded (e.g. a test that called os.Exit). Only call Flush once
+// the event stream has ended.
+func (r *resultPackageGrouper) Flush() error {
+	if r.err != nil {
+		return r.err
+	}
+	pkgs := make([]string, 0, len(r.pkgResults))
+	for pkg := range r.pkgResults {
+		pkgs = append(pkgs, pkg)
+	}
+	sort.Strings(pkgs)
+	for _, pkg := range pkgs {
+		if err := r.forward(r.pkgResults[pkg]...); err != nil {
+			return r.err
+		}
+	}
+	r.pkgResults = make(map[string][]result)
 	return nil
 }
 
